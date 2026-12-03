@@ -1,0 +1,204 @@
+openapi: 3.0.3
+info:
+  title: Транспортный уровень
+  version: 1.0.0
+  description: |
+    Связующий уровень между прикладным и агентным.
+
+    1. **Send** — принимает отзыв от сервера прикладного уровня и передаёт его на агентный уровень
+       (`POST /api/v1/process` агентного уровня). Агент сразу подтверждает приём, генерация идёт
+       асинхронно, поэтому транспорт отвечает 202 Accepted, не дожидаясь результата.
+    2. **Segment** — принимает сегменты от агентного уровня. Перед внесением в очередь сегмент
+       теряется с вероятностью R = 3 %, остальные записываются в топик `segments` Apache Kafka.
+    3. Раз в N = 2 секунды сборщик читает накопившиеся сегменты из Kafka, группирует их по паре
+       (`sender`, `send_time`) и собирает сообщение по `segment_number`. Готовое сообщение
+       передаётся на прикладной уровень (`POST /api/v1/receive` прикладного уровня).
+       Если в течение K = 2 циклов по неполному сообщению не пришло новых сегментов, либо агент
+       прислал сегмент с `error = true`, сообщение передаётся с признаком ошибки и пустым `payload`.
+servers:
+  - url: http://localhost:8001
+    description: Сервер транспортного уровня
+tags:
+  - name: Send
+    description: Приём отзыва от прикладного уровня
+  - name: Segment
+    description: Приём сегментов от агентного уровня
+paths:
+  /api/v1/send:
+    post:
+      tags: [Send]
+      summary: Send — приём отзыва от прикладного уровня и передача на агентный уровень
+      description: |
+        Вызывается сервером прикладного уровня, когда пользователь отправляет отзыв.
+        Транспортный уровень пересылает запрос агенту и не удерживает соединение на время генерации.
+        Ответ 422 агентного уровня (например, пустой текст отзыва) передаётся вызывающей стороне без изменений.
+      operationId: send
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReviewRequest'
+            examples:
+              text:
+                summary: Отзыв введён текстом
+                value:
+                  sender: user1
+                  send_time: '2026-10-24T12:00:00.000Z'
+                  payload: Заказ привезли через неделю, коробка мятая, но деталь подошла.
+                  review_text: Заказ привезли через неделю, коробка мятая, но деталь подошла.
+                  target_tone: positive
+      responses:
+        '202':
+          description: Запрос принят и передаётся на агентный уровень
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ack'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          description: Агентный уровень недоступен
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                detail: Агентный уровень недоступен
+  /api/v1/segment:
+    post:
+      tags: [Segment]
+      summary: Segment — приём сегмента от агентного уровня
+      description: |
+        Агентный уровень вызывает метод для каждого сегмента части ответа.
+        Ответ 202 возвращается и для потерянного сегмента (потеря моделируется незаметно для отправителя).
+      operationId: segment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Segment'
+            examples:
+              segment:
+                summary: Обычный сегмент
+                value:
+                  sender: user1
+                  send_time: '2026-10-24T12:00:05.123456Z'
+                  segment_count: 3
+                  segment_number: 1
+                  error: false
+                  payload: 0JfQsNC60LDQtyDQtNC+0YHRgtCw0LLQuNC70Lgg0LfQsCDQvdC10LTQtdC70Y4g4oCUINCy
+                  review_text: Заказ привезли через неделю, коробка мятая, но деталь подошла.
+                  target_tone: positive
+              llmError:
+                summary: Ошибка генерации на агентном уровне
+                value:
+                  sender: user1
+                  send_time: '2026-10-24T12:00:05.123456Z'
+                  segment_count: 1
+                  segment_number: 1
+                  error: true
+                  payload: ''
+                  review_text: Заказ привезли через неделю, коробка мятая, но деталь подошла.
+                  target_tone: positive
+      responses:
+        '202':
+          description: Сегмент принят
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ack'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          description: Не удалось записать сегмент в очередь Apache Kafka
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                detail: Очередь сообщений недоступна
+components:
+  responses:
+    ValidationError:
+      description: Некорректное тело запроса
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            detail: segment_number больше segment_count
+  schemas:
+    Tone:
+      type: string
+      description: Требуемая тональность
+      enum: [positive, negative, neutral]
+    ReviewRequest:
+      type: object
+      description: Отзыв пользователя и требуемая тональность
+      required: [sender, send_time, payload, review_text, target_tone]
+      properties:
+        sender:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Имя пользователя (отправитель)
+        send_time:
+          type: string
+          format: date-time
+          description: Время отправки запроса
+        payload:
+          type: string
+          description: Текст отзыва (полезная нагрузка сообщения)
+        review_text:
+          type: string
+          maxLength: 10000
+          description: Исходный текст отзыва
+        target_tone:
+          $ref: '#/components/schemas/Tone'
+    Segment:
+      type: object
+      description: Сегмент части ответа агентного уровня
+      required: [sender, send_time, segment_count, segment_number, error, payload, review_text, target_tone]
+      properties:
+        sender:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Имя пользователя, запросившего обработку отзыва
+        send_time:
+          type: string
+          format: date-time
+          description: Время отправки части ответа; идентификатор сообщения
+        segment_count:
+          type: integer
+          minimum: 1
+          description: Общая длина сообщения в сегментах
+        segment_number:
+          type: integer
+          minimum: 1
+          description: Номер данного сегмента в сообщении (с 1)
+        error:
+          type: boolean
+          description: Признак ошибки генерации на агентном уровне
+        payload:
+          type: string
+          format: byte
+          description: Фрагмент текста ответа (до X = 256 байт UTF-8) в Base64
+        review_text:
+          type: string
+          description: Исходный текст отзыва
+        target_tone:
+          $ref: '#/components/schemas/Tone'
+    Ack:
+      type: object
+      properties:
+        status:
+          type: string
+          example: accepted
+    Error:
+      type: object
+      properties:
+        detail:
+          type: string

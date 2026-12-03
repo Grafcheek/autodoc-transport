@@ -1,0 +1,13 @@
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+
+# Build output and runtime logs
+/transport/transport
+*.exe
+*.log
+
+# Operating system files
+.DS_Store
+Thumbs.db
